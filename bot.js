@@ -3,18 +3,23 @@
 /**
  * Discord Ticket Bot - single-file edition.
  *
- * Tickets, Order Complete with automatic vouch detection, webhook management,
- * an in-Discord settings dashboard, HTML transcripts, logging and statistics.
+ * Tickets with a PayPal / Cash App payment picker, Order Complete with
+ * automatic vouch detection, automatic member and buyer roles, webhook
+ * management, an in-Discord settings dashboard, HTML transcripts, logging
+ * and statistics.
  *
  * Setup
  *   1. Discord Developer Portal -> your application -> Bot: copy the token and
- *      turn on "Message Content Intent".
+ *      turn on "Message Content Intent" and "Server Members Intent".
  *   2. Set the DISCORD_TOKEN environment variable (Railway: Service -> Variables,
- *      or a local .env file containing DISCORD_TOKEN=your-token).
+ *      Fly.io: Secrets, or a local .env file containing DISCORD_TOKEN=your-token).
  *   3. npm install, then npm start.
- *   4. On Railway, attach a volume to the service so settings and tickets
- *      survive redeploys. The bot finds it automatically.
+ *   4. Keep your data across redeploys. Railway: attach a volume to the service
+ *      (found automatically). Fly.io: create a volume, mount it at /data and
+ *      set the secret DATABASE_PATH=/data/ticket-bot.db.
  *   5. In your server run:  /ticket setup   then   /ticket settings
+ *   6. For the member role (given on join) and the buyer role (given after a
+ *      vouch): drag the bot's own role above them in Server Settings -> Roles.
  *
  * Optional environment variables
  *   GUILD_ID              register commands to one server only (instant, for testing)
@@ -60,6 +65,7 @@ function __load(id) {
   __cache[id] = module;
   const localRequire = (request) =>
     request.startsWith('.') ? __load(__resolve(id, request)) : __nativeRequire(request);
+  localRequire.resolve = (request) => __nativeRequire.resolve(request);
   __definitions[id](module, module.exports, localRequire);
   return module.exports;
 }
@@ -860,6 +866,41 @@ const DEFAULT_SETTINGS = Object.freeze({
       'Thank you for your vouch, {user}! 💚 Your feedback means a lot to us.',
   },
 
+  /**
+   * The "How would you like to pay?" message posted in every new ticket.
+   * Each method is a button; picking one shows that method's details.
+   */
+  payment: {
+    enabled: true,
+    title: '💳 Payment Method',
+    description: 'How would you like to pay, {user}? Pick an option below and the payment details will appear here.',
+    color: '#5865F2',
+    /** Shown under the details once a method is picked (blank = nothing). */
+    instructions: 'Once you have paid, please send a screenshot of the payment in this ticket.',
+    paypal: {
+      enabled: true,
+      label: 'PayPal',
+      emoji: '🅿️',
+      /** Where to send the money: email / paypal.me link, name, anything else. */
+      details: null,
+    },
+    cashapp: {
+      enabled: true,
+      label: 'Cash App',
+      emoji: '💵',
+      /** Where to send the money: $cashtag, name, anything else. */
+      details: null,
+    },
+  },
+
+  /** Roles the bot hands out on its own. */
+  roles: {
+    /** Given to everyone who joins the server. */
+    memberRoleId: null,
+    /** Given to a customer when their vouch is detected. */
+    buyerRoleId: null,
+  },
+
   channels: {
     ticketParentId: null,
     logChannelId: null,
@@ -1155,6 +1196,10 @@ const MIGRATIONS = [
   );
   CREATE INDEX IF NOT EXISTS idx_panels_guild ON panels (guild_id);
   `,
+  // v2 - the payment method a customer picked inside their ticket
+  `
+  ALTER TABLE tickets ADD COLUMN payment_method TEXT;
+  `,
 ];
 
 let db = null;
@@ -1422,7 +1467,7 @@ const UPDATABLE = new Set([
   'reopened_at', 'reopened_by', 'completed_at', 'completed_by', 'awaiting_vouch',
   'vouch_deadline', 'vouched_at', 'vouch_message_id', 'scheduled_close_at',
   'scheduled_close_reason', 'scheduled_delete_at', 'deleted_at', 'deleted_by',
-  'transcript_message_count', 'category_name',
+  'transcript_message_count', 'category_name', 'payment_method',
 ]);
 
 function hydrate(row) {
@@ -1855,6 +1900,9 @@ const LOG_TYPES = {
   order_completed: { emoji: '✅', title: 'Order Completed', color: config.colors.success },
   vouch_detected: { emoji: '⭐', title: 'Vouch Detected', color: 0xf1c40f },
   vouch_timeout: { emoji: '⌛', title: 'Vouch Timed Out', color: config.colors.warning },
+  payment_selected: { emoji: '💳', title: 'Payment Method Selected', color: config.colors.brand },
+  role_given: { emoji: '🏷️', title: 'Role Given', color: config.colors.success },
+  role_failed: { emoji: '🏷️', title: 'Role Could Not Be Given', color: config.colors.danger },
   transcript_generated: { emoji: '📄', title: 'Transcript Generated', color: config.colors.brand },
   webhook_created: { emoji: '🪝', title: 'Webhook Created', color: config.colors.success },
   webhook_deleted: { emoji: '🪝', title: 'Webhook Deleted', color: config.colors.danger },
@@ -2144,6 +2192,341 @@ module.exports = {
 };
 });
 
+/* ================================ MODULE: src/services/paymentService.js == */
+
+__define('src/services/paymentService.js', (module, exports, require) => {
+/**
+ * The payment method picker shown inside new tickets.
+ *
+ * One message with a button per enabled method (PayPal, Cash App). When the
+ * customer picks one, that same message is updated to show where to send the
+ * money, and the choice is saved on the ticket. The wording, the button
+ * labels and the payment details all come from the server's settings.
+ */
+
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } = require('discord.js');
+const config = require('../config');
+const { getSettings } = require('../database/settings');
+const { buildContext, fill } = require('../utils/placeholders');
+const { colorToInt, parseEmoji, truncate } = require('../utils/validators');
+const logger = require('../utils/logger');
+
+/** The two method slots, in the order their buttons are shown. */
+const METHOD_KEYS = ['paypal', 'cashapp'];
+const FALLBACK_LABELS = { paypal: 'PayPal', cashapp: 'Cash App' };
+
+function describeMethod(settings, key) {
+  const method = settings.payment?.[key];
+  if (!method || !METHOD_KEYS.includes(key)) return null;
+  return {
+    key,
+    enabled: Boolean(method.enabled),
+    label: truncate(String(method.label || FALLBACK_LABELS[key]).trim() || FALLBACK_LABELS[key], 80),
+    emoji: method.emoji || null,
+    details: method.details ? String(method.details) : null,
+  };
+}
+
+/** Every method whose button is currently shown. */
+function listMethods(settings) {
+  return METHOD_KEYS.map((key) => describeMethod(settings, key)).filter((method) => method && method.enabled);
+}
+
+/** An enabled method by key, or null. */
+function findMethod(settings, key) {
+  return listMethods(settings).find((method) => method.key === key) || null;
+}
+
+/** Display name of a saved choice, even if that method has since been turned off. */
+function methodName(settings, key) {
+  return describeMethod(settings, key)?.label ?? null;
+}
+
+/** True when new tickets should get the payment picker. */
+function isEnabled(settings) {
+  return Boolean(settings.payment?.enabled) && listMethods(settings).length > 0;
+}
+
+function buildButtons(methods, selectedKey) {
+  return new ActionRowBuilder().addComponents(
+    methods.map((method) => {
+      const button = new ButtonBuilder()
+        .setCustomId(`tktp:${method.key}`)
+        .setLabel(method.label)
+        .setStyle(method.key === selectedKey ? ButtonStyle.Success : ButtonStyle.Secondary);
+      const emoji = parseEmoji(method.emoji || '');
+      if (emoji) button.setEmoji(emoji);
+      return button;
+    }),
+  );
+}
+
+/**
+ * Builds the picker message for a ticket: the question while nothing is
+ * picked, or the chosen method's details once the customer has picked.
+ */
+function buildPaymentMessage(guild, ticket, settings = getSettings(guild.id)) {
+  const methods = listMethods(settings);
+  const { payment } = settings;
+  const context = buildContext({ guild, ticket, settings });
+  const selected = methods.find((method) => method.key === ticket.payment_method) || null;
+
+  const embed = new EmbedBuilder().setColor(colorToInt(payment.color, config.colors.brand));
+  const title = fill(payment.title, context);
+  if (title) embed.setTitle(truncate(title, 256));
+
+  if (!selected) {
+    embed.setDescription(truncate(fill(payment.description, context) || 'How would you like to pay?', 4096));
+  } else {
+    const emoji = parseEmoji(selected.emoji || '') ? `${selected.emoji} ` : '';
+    embed.setDescription(`<@${ticket.user_id}>, you are paying with **${selected.label}**.`);
+    embed.addFields({
+      name: truncate(`${emoji}${selected.label}`, 256),
+      value: selected.details
+        ? truncate(fill(selected.details, context), 1024)
+        : '*Our team will send the payment details in this ticket shortly.*',
+    });
+    const instructions = fill(payment.instructions, context);
+    if (instructions) embed.addFields({ name: '📌 Next step', value: truncate(instructions, 1024) });
+    if (methods.length > 1) embed.setFooter({ text: 'Picked the wrong one? Press the other button to switch.' });
+  }
+
+  return { embeds: [embed], components: methods.length ? [buildButtons(methods, selected?.key)] : [] };
+}
+
+/**
+ * Posts the picker in a freshly opened ticket.
+ * Never throws - a problem here must not stop the ticket from opening.
+ */
+async function sendPrompt(guild, channel, ticket, settings = getSettings(guild.id)) {
+  if (!isEnabled(settings)) return null;
+  try {
+    return await channel.send({ ...buildPaymentMessage(guild, ticket, settings), allowedMentions: { parse: [] } });
+  } catch (error) {
+    logger.warn(`Could not post the payment picker in ticket ${ticket.id}: ${error.message}`);
+    return null;
+  }
+}
+
+module.exports = { METHOD_KEYS, listMethods, findMethod, methodName, isEnabled, buildPaymentMessage, sendPrompt };
+});
+
+/* =================================== MODULE: src/services/roleService.js == */
+
+__define('src/services/roleService.js', (module, exports, require) => {
+/**
+ * Roles the bot hands out by itself:
+ *  - the member role, to everyone who joins the server, and
+ *  - the buyer role, to a customer whose vouch was detected.
+ *
+ * Nothing in here throws. A role that cannot be given (deleted, above the
+ * bot's own role, missing permission) is reported in the log channel instead.
+ */
+
+const { GatewayIntentBits, PermissionFlagsBits } = require('discord.js');
+const { getSettings } = require('../database/settings');
+const cooldowns = require('../utils/cooldowns');
+const { UserError, getDiscordCode } = require('../utils/errors');
+const logger = require('../utils/logger');
+const { log } = require('./logService');
+
+/** Permissions that are far too powerful for a role the bot hands out to anyone automatically. */
+const POWERFUL_PERMISSIONS = {
+  Administrator: 'Administrator',
+  ManageGuild: 'Manage Server',
+  ManageRoles: 'Manage Roles',
+  ManageChannels: 'Manage Channels',
+  ManageWebhooks: 'Manage Webhooks',
+  KickMembers: 'Kick Members',
+  BanMembers: 'Ban Members',
+  ModerateMembers: 'Timeout Members',
+  ManageMessages: 'Manage Messages',
+  MentionEveryone: 'Mention Everyone',
+};
+
+/** Names of the powerful permissions a role carries (empty for an ordinary role). */
+function powerfulPermissions(role) {
+  if (!role || !role.permissions || typeof role.permissions.has !== 'function') return [];
+  return Object.entries(POWERFUL_PERMISSIONS)
+    .filter(([flag]) => role.permissions.has(PermissionFlagsBits[flag], false))
+    .map(([, label]) => label);
+}
+
+/**
+ * Checks a role an administrator picked as the member or buyer role.
+ * Throws a UserError for roles that must never be handed out automatically.
+ */
+function assertSafeChoice(guild, role) {
+  if (!role || role.id === guild.id) {
+    throw new UserError('`@everyone` cannot be used here — please choose a specific role.');
+  }
+  if (role.managed) {
+    throw new UserError('That role belongs to a bot or integration, so it cannot be given to members.');
+  }
+  const powerful = powerfulPermissions(role);
+  if (powerful.length > 0) {
+    throw new UserError(
+      `<@&${role.id}> has powerful permissions (**${powerful.join(', ')}**). Giving it out automatically would hand ` +
+        'those permissions to anyone, so please pick an ordinary role.',
+    );
+  }
+}
+
+/**
+ * Explains why the bot cannot give out a role, or returns null when it can.
+ * Used both before trying and to show warnings in the settings dashboard.
+ */
+function roleProblem(guild, roleId) {
+  const role = roleId ? guild.roles.cache.get(roleId) : null;
+  if (!role) return 'the role no longer exists';
+  if (role.id === guild.id) return '`@everyone` cannot be given out';
+  if (role.managed) return 'it belongs to a bot or integration and cannot be given to members';
+  const powerful = powerfulPermissions(role);
+  if (powerful.length > 0) {
+    return `it has powerful permissions (**${powerful.join(', ')}**) that should never be handed out automatically`;
+  }
+  const me = guild.members.me;
+  if (!me) return null;
+  if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) return 'I am missing the **Manage Roles** permission';
+  const highest = me.roles?.highest;
+  if (highest && typeof highest.comparePositionTo === 'function' && highest.comparePositionTo(role) <= 0) {
+    return 'it is above my own role — open **Server Settings → Roles** and drag my role above it';
+  }
+  return null;
+}
+
+/** Turns a Discord error into the end of a "... because <reason>" sentence. */
+function explain(error) {
+  const code = getDiscordCode(error);
+  if (code === 10007 || code === 10013) return 'they are no longer in the server';
+  if (code === 10011) return 'the role no longer exists';
+  if (code === 50013 || code === 50001) {
+    return 'Discord refused — my role has to be above it and I need the **Manage Roles** permission';
+  }
+  return `Discord returned an error (${String(error?.message ?? 'unknown').slice(0, 150)})`;
+}
+
+/**
+ * Whether Discord sends this bot "member joined" events. That needs the
+ * Server Members Intent, which has to be switched on in the Developer Portal.
+ */
+function canSeeJoins(client) {
+  const intents = client?.options?.intents;
+  if (!intents || typeof intents.has !== 'function') return true;
+  return intents.has(GatewayIntentBits.GuildMembers);
+}
+
+/**
+ * Gives a role to a member.
+ * @returns {Promise<{ok: boolean, already?: boolean, reason?: string}>}
+ */
+async function giveRole(guild, memberOrId, roleId, reason) {
+  const problem = roleProblem(guild, roleId);
+  if (problem) return { ok: false, reason: problem };
+  try {
+    const member =
+      typeof memberOrId === 'string'
+        ? guild.members.cache.get(memberOrId) || (await guild.members.fetch(memberOrId))
+        : memberOrId;
+    if (member.roles.cache.has(roleId)) return { ok: true, already: true };
+    await member.roles.add(roleId, reason);
+    return { ok: true, already: false };
+  } catch (error) {
+    return { ok: false, reason: explain(error) };
+  }
+}
+
+/** Reports a failed role at most once every 10 minutes per role, so a busy server is not flooded. */
+async function reportFailure(guild, { roleId, userId, username, what, reason }) {
+  logger.warn(`Could not give the ${what} role in ${guild.id}: ${reason}`);
+  if (cooldowns.hit(`role-failed:${guild.id}:${roleId}`, 10 * 60 * 1000) > 0) return;
+  await log(guild, 'role_failed', {
+    userId,
+    username,
+    details: `I could not give the ${what} role <@&${roleId}> because ${reason}.`,
+  });
+}
+
+/* ------------------------------------------------------------- member role */
+
+/**
+ * Gives the member role to someone who just joined.
+ * Bots are skipped, and members who still have to accept the server rules
+ * get the role once they have accepted them.
+ */
+async function handleMemberJoined(member) {
+  try {
+    const guild = member.guild;
+    if (!guild || !member.user || member.user.bot) return null;
+    const roleId = getSettings(guild.id).roles.memberRoleId;
+    if (!roleId) return null;
+    if (member.pending) return null;
+    const result = await giveRole(guild, member, roleId, 'Member role for new members');
+    if (!result.ok) {
+      await reportFailure(guild, {
+        roleId,
+        userId: member.id,
+        username: member.user.username,
+        what: 'member',
+        reason: result.reason,
+      });
+    }
+    return result;
+  } catch (error) {
+    logger.error('Error while giving the member role:', error && error.stack ? error.stack : error);
+    return null;
+  }
+}
+
+/** Members who had to accept the server rules first get the role the moment they do. */
+async function handleMemberUpdated(oldMember, newMember) {
+  if (!oldMember || !newMember || !oldMember.pending || newMember.pending) return null;
+  return handleMemberJoined(newMember);
+}
+
+/* -------------------------------------------------------------- buyer role */
+
+/**
+ * Gives the buyer role to the customer of a ticket whose vouch was detected.
+ * @returns {Promise<{ok: boolean, already?: boolean, roleId: string}|null>} null when no buyer role is set
+ */
+async function giveBuyerRole(guild, ticket, member = null) {
+  try {
+    const roleId = getSettings(guild.id).roles.buyerRoleId;
+    if (!roleId) return null;
+    const result = await giveRole(guild, member || ticket.user_id, roleId, `Vouch received (ticket #${ticket.number})`);
+    if (result.ok) {
+      if (!result.already) {
+        await log(guild, 'role_given', { ticket, details: `Buyer role <@&${roleId}> given after their vouch.` });
+      }
+    } else {
+      await reportFailure(guild, {
+        roleId,
+        userId: ticket.user_id,
+        username: ticket.username,
+        what: 'buyer',
+        reason: result.reason,
+      });
+    }
+    return { ...result, roleId };
+  } catch (error) {
+    logger.error('Error while giving the buyer role:', error && error.stack ? error.stack : error);
+    return null;
+  }
+}
+
+module.exports = {
+  assertSafeChoice,
+  roleProblem,
+  powerfulPermissions,
+  canSeeJoins,
+  giveRole,
+  handleMemberJoined,
+  handleMemberUpdated,
+  giveBuyerRole,
+};
+});
+
 /* ===================================== MODULE: src/services/scheduler.js == */
 
 __define('src/services/scheduler.js', (module, exports, require) => {
@@ -2351,6 +2734,7 @@ const { isAdmin, missingBotPermissions } = require('../utils/permissions');
 const logger = require('../utils/logger');
 const { log } = require('./logService');
 const transcripts = require('./transcriptService');
+const payments = require('./paymentService');
 
 /** Ticket ids with a lifecycle action in progress (prevents double closes / deletes). */
 const busy = new Set();
@@ -2392,6 +2776,8 @@ function buildTicketEmbed(guild, ticket, settings = getSettings(guild.id)) {
     { name: '🕒 Opened', value: timestamp(ticket.created_at, 'R'), inline: true },
     { name: '🔢 Ticket', value: `#${ticketNumber(ticket.number)}`, inline: true },
   );
+  const paymentName = ticket.payment_method ? payments.methodName(settings, ticket.payment_method) : null;
+  if (paymentName) embed.addFields({ name: '💳 Payment', value: truncate(paymentName, 100), inline: true });
   for (const entry of (ticket.answers || []).slice(0, 10)) {
     embed.addFields({
       name: truncate(entry.question || 'Question', 256),
@@ -2669,6 +3055,9 @@ async function openTicket({ guild, member, category = null, answers = [] }) {
     if (channel) channel.delete('Ticket creation failed').catch(() => {});
     throw error;
   }
+
+  // "How would you like to pay?" - optional, and never allowed to block the ticket.
+  await payments.sendPrompt(guild, channel, ticket, settings);
 
   await log(guild, 'ticket_created', {
     ticket,
@@ -3736,6 +4125,8 @@ __define('src/services/vouchService.js', (module, exports, require) => {
  *  - Only tickets that were marked complete and are still open qualify.
  *  - One vouch message closes at most one ticket (enforced inside a database
  *    transaction and by a UNIQUE index on the vouch message id).
+ *
+ * A detected vouch also earns the customer the buyer role, when one is set.
  */
 
 const { EmbedBuilder } = require('discord.js');
@@ -3748,6 +4139,7 @@ const { timestamp } = require('../utils/format');
 const logger = require('../utils/logger');
 const { log } = require('./logService');
 const ticketService = require('./ticketService');
+const roleService = require('./roleService');
 
 /** Decides whether a message counts as a vouch. Pure function - easy to test. */
 function isVouchCandidate(message, settings) {
@@ -3800,6 +4192,9 @@ async function handleMessage(message) {
       (message.content ? `\n> ${truncate(message.content.replace(/\n/g, ' '), 300)}` : ''),
   });
 
+  // The customer has vouched for a completed order: they are now a buyer.
+  const buyer = await roleService.giveBuyerRole(guild, scheduled, message.member || null);
+
   const channel = scheduled.channel_id ? guild.channels.cache.get(scheduled.channel_id) : null;
   if (!channel) {
     logger.debug(`Vouch detected for ticket ${scheduled.id} but its channel is gone.`);
@@ -3812,6 +4207,7 @@ async function handleMessage(message) {
     .setTitle('⭐ Vouch Received')
     .setDescription(
       `${fill(settings.vouch.confirmMessage, context)}\n\n` +
+        (buyer?.ok && !buyer.already ? `🏷️ You have been given the <@&${buyer.roleId}> role.\n\n` : '') +
         (delaySeconds > 0
           ? `🔒 This ticket will close automatically ${timestamp(closeAt, 'R')}.`
           : '🔒 This ticket is now being closed.'),
@@ -3916,6 +4312,8 @@ const { respond } = require('../utils/respond');
 const { truncate } = require('../utils/validators');
 const { refreshPanelsSoon } = require('../services/panelService');
 const { logSoon } = require('../services/logService');
+const payments = require('../services/paymentService');
+const roleService = require('../services/roleService');
 const { SECTIONS, buildModal, applyModal } = require('./settingsSchema');
 
 const CHANNEL_PICKERS = [
@@ -3945,22 +4343,50 @@ const CHANNEL_PICKERS = [
   },
 ];
 
+/** On / off switches. `view` is the dashboard page each one lives on. */
 const TOGGLES = {
-  customerCanClose: { label: 'Customers can close', path: 'behavior.customerCanClose' },
-  pingStaff: { label: 'Ping staff on open', path: 'behavior.pingStaff' },
-  dmTranscript: { label: 'DM transcript to customer', path: 'behavior.dmTranscript' },
-  reactToVouch: { label: 'React ✅ to vouches', path: 'behavior.reactToVouch' },
+  customerCanClose: { label: 'Customers can close', path: 'behavior.customerCanClose', view: 'permissions' },
+  pingStaff: { label: 'Ping staff on open', path: 'behavior.pingStaff', view: 'permissions' },
+  dmTranscript: { label: 'DM transcript to customer', path: 'behavior.dmTranscript', view: 'permissions' },
+  reactToVouch: { label: 'React ✅ to vouches', path: 'behavior.reactToVouch', view: 'permissions' },
+  paymentEnabled: { label: 'Ask how they want to pay', path: 'payment.enabled', view: 'payments' },
+  paypalEnabled: { label: (s) => `${s.payment.paypal.label} button`, path: 'payment.paypal.enabled', view: 'payments' },
+  cashappEnabled: { label: (s) => `${s.payment.cashapp.label} button`, path: 'payment.cashapp.enabled', view: 'payments' },
 };
 
+/** A toggle's name. The payment buttons are named after whatever the server called them. */
+const toggleLabel = (toggle, settings) => (typeof toggle.label === 'function' ? toggle.label(settings) : toggle.label);
+
+/** Role pickers on the "Automatic roles" page. */
+const ROLE_PICKERS = [
+  {
+    path: 'roles.memberRoleId',
+    name: 'Member role',
+    placeholder: '👋 Member role — given to everyone who joins',
+    explain: 'given to everyone who joins the server',
+  },
+  {
+    path: 'roles.buyerRoleId',
+    name: 'Buyer role',
+    placeholder: '🛒 Buyer role — given when a vouch is detected',
+    explain: 'given to a customer when their vouch is detected',
+  },
+];
+
 const VIEWS = {
+  payments: { emoji: '🔀', label: 'Payment on / off', description: 'Turn the payment question or a single method on or off' },
+  roles: { emoji: '🏷️', label: 'Automatic roles', description: 'Member role on join, buyer role after a vouch' },
   channels: { emoji: '📁', label: 'Channels', description: 'Ticket category, logs, transcripts and vouch channel' },
   staff: { emoji: '👥', label: 'Staff & webhook roles', description: 'Who can manage tickets and webhooks' },
   permissions: { emoji: '🔒', label: 'Permissions & behavior', description: 'Customer permissions and toggles' },
   categories: { emoji: '🗂️', label: 'Ticket categories', description: 'View categories and their questions' },
 };
 
+const readPath = (settings, dottedPath) => dottedPath.split('.').reduce((acc, key) => acc[key], settings);
+
 const mention = {
   channel: (id) => (id ? `<#${id}>` : '`Not set`'),
+  role: (id) => (id ? `<@&${id}>` : '`Not set`'),
   roles: (ids) => (ids && ids.length ? ids.map((id) => `<@&${id}>`).join(' ') : '`None`'),
   flag: (value) => (value ? '✅ On' : '❌ Off'),
 };
@@ -3977,7 +4403,12 @@ function buildOverviewEmbed(guild) {
   const settings = getSettings(guild.id);
   const categories = categoriesDb.list(guild.id);
   const panels = panelsDb.list(guild.id);
-  const { channels, auto, limits, behavior, panel } = settings;
+  const { channels, auto, limits, behavior, panel, payment, roles } = settings;
+  const paymentLines = payments.METHOD_KEYS.map((key) => {
+    const method = payment[key];
+    const state = !method.enabled ? 'Off' : method.details ? 'Details set' : '⚠️ No details yet';
+    return `**${truncate(method.label, 30)}:** ${state}`;
+  });
 
   const check = (ok) => (ok ? '✅' : '⚠️');
   const checklist = [
@@ -4023,6 +4454,16 @@ function buildOverviewEmbed(guild) {
         inline: true,
       },
       {
+        name: '💳 Payments',
+        value: `**Ask in new tickets:** ${payment.enabled ? 'Yes' : 'No'}\n${paymentLines.join('\n')}`,
+        inline: true,
+      },
+      {
+        name: '🏷️ Automatic roles',
+        value: `**New members:** ${mention.role(roles.memberRoleId)}\n**After a vouch:** ${mention.role(roles.buyerRoleId)}`,
+        inline: true,
+      },
+      {
         name: `🗂️ Categories (${categories.length})`,
         value: categories.length
           ? truncate(categories.map((c) => `${c.emoji ? `${c.emoji} ` : ''}${c.name}`).join(' • '), 1024)
@@ -4055,6 +4496,20 @@ function buildHome(guild) {
 }
 
 /* ------------------------------------------------------------------- views */
+
+const togglesFor = (view) => Object.entries(TOGGLES).filter(([, toggle]) => toggle.view === view);
+
+/** A row of green / grey on-off buttons for one dashboard page. */
+function toggleRow(view, settings) {
+  return new ActionRowBuilder().addComponents(
+    togglesFor(view).map(([key, toggle]) =>
+      new ButtonBuilder()
+        .setCustomId(`dashb:${key}`)
+        .setLabel(truncate(toggleLabel(toggle, settings), 80))
+        .setStyle(readPath(settings, toggle.path) ? ButtonStyle.Success : ButtonStyle.Secondary),
+    ),
+  );
+}
 
 function buildChannelsView(guild) {
   const settings = getSettings(guild.id);
@@ -4141,11 +4596,8 @@ function buildPermissionsView(guild) {
       },
       {
         name: 'Behavior',
-        value: Object.values(TOGGLES)
-          .map((toggle) => {
-            const value = toggle.path.split('.').reduce((acc, key) => acc[key], settings);
-            return `${mention.flag(value)} — ${toggle.label}`;
-          })
+        value: togglesFor('permissions')
+          .map(([, toggle]) => `${mention.flag(readPath(settings, toggle.path))} — ${toggleLabel(toggle, settings)}`)
           .join('\n'),
         inline: true,
       },
@@ -4166,17 +4618,94 @@ function buildPermissionsView(guild) {
       })),
     );
 
-  const toggles = new ActionRowBuilder().addComponents(
-    Object.entries(TOGGLES).map(([key, toggle]) => {
-      const value = toggle.path.split('.').reduce((acc, part) => acc[part], settings);
-      return new ButtonBuilder()
-        .setCustomId(`dashb:${key}`)
-        .setLabel(truncate(toggle.label, 80))
-        .setStyle(value ? ButtonStyle.Success : ButtonStyle.Secondary);
-    }),
-  );
+  return {
+    embeds: [embed],
+    components: [new ActionRowBuilder().addComponents(menu), toggleRow('permissions', settings), backRow()],
+  };
+}
 
-  return { embeds: [embed], components: [new ActionRowBuilder().addComponents(menu), toggles, backRow()] };
+/* ---------------------------------------------------------------- payments */
+
+function buildPaymentsView(guild) {
+  const settings = getSettings(guild.id);
+  const { payment } = settings;
+  const embed = new EmbedBuilder()
+    .setColor(config.colors.brand)
+    .setTitle('💳 Payments')
+    .setDescription(
+      'When a ticket opens, the customer is asked how they want to pay. ' +
+        'They press a button and your details for that method are shown in the ticket.\n\n' +
+        `**Ask in new tickets:** ${mention.flag(payment.enabled)}`,
+    );
+  for (const key of payments.METHOD_KEYS) {
+    const method = payment[key];
+    embed.addFields({
+      name: truncate(`${method.emoji ? `${method.emoji} ` : ''}${method.label} — ${method.enabled ? 'button on' : 'button off'}`, 256),
+      value: method.details
+        ? truncate(method.details, 500)
+        : '⚠️ No details yet. Customers who pick this are told that staff will send the details.',
+    });
+  }
+  embed.addFields(
+    { name: '💬 Question', value: truncate(payment.description || '`Not set`', 500) },
+    { name: '📌 Note shown after they pick', value: truncate(payment.instructions || '`None`', 500) },
+  );
+  embed.setFooter({ text: 'Changes apply to tickets opened from now on' });
+
+  const edit = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('dash:modal:payment_methods')
+      .setLabel('Edit payment details')
+      .setEmoji('✏️')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId('dash:modal:payment_prompt')
+      .setLabel('Edit the question')
+      .setEmoji('💬')
+      .setStyle(ButtonStyle.Primary),
+  );
+  return { embeds: [embed], components: [toggleRow('payments', settings), edit, backRow()] };
+}
+
+/* ------------------------------------------------------------------- roles */
+
+function buildRolesView(guild) {
+  const settings = getSettings(guild.id);
+  const lines = [];
+  const warnings = [];
+  for (const picker of ROLE_PICKERS) {
+    const id = readPath(settings, picker.path);
+    lines.push(`**${picker.name}:** ${mention.role(id)} — ${picker.explain}.`);
+    const problem = id ? roleService.roleProblem(guild, id) : null;
+    if (problem) warnings.push(`⚠️ I cannot give out <@&${id}> yet: ${problem}.`);
+  }
+  if (settings.roles.memberRoleId && !roleService.canSeeJoins(guild.client)) {
+    warnings.push(
+      '⚠️ Discord is not telling me when people join. In the **Discord Developer Portal → your application → Bot**, ' +
+        'turn on **Server Members Intent**, then restart the bot.',
+    );
+  }
+  const embed = new EmbedBuilder()
+    .setColor(config.colors.brand)
+    .setTitle('🏷️ Automatic Roles')
+    .setDescription(
+      `${lines.join('\n')}\n\n` +
+        (warnings.length ? `${warnings.join('\n')}\n\n` : '') +
+        'Use the pickers below. Clear a picker to stop giving that role.\n' +
+        '*My own role has to sit above these roles in Server Settings → Roles, and I need Manage Roles.*',
+    );
+
+  const rows = ROLE_PICKERS.map((picker) => {
+    const id = readPath(settings, picker.path);
+    const menu = new RoleSelectMenuBuilder()
+      .setCustomId(`dashs:${picker.path}`)
+      .setPlaceholder(truncate(picker.placeholder, 150))
+      .setMinValues(0)
+      .setMaxValues(1);
+    if (id && guild.roles.cache.has(id)) menu.setDefaultRoles(id);
+    return new ActionRowBuilder().addComponents(menu);
+  });
+  return { embeds: [embed], components: [...rows, backRow()] };
 }
 
 function describeCategory(category) {
@@ -4219,6 +4748,8 @@ function buildCategoriesView(guild) {
 }
 
 const VIEW_BUILDERS = {
+  payments: buildPaymentsView,
+  roles: buildRolesView,
   channels: buildChannelsView,
   staff: buildStaffView,
   permissions: buildPermissionsView,
@@ -4253,7 +4784,7 @@ async function handle(interaction) {
     logSoon(guild, 'settings_changed', { staffId: interaction.user.id, details: `Updated: ${section.label}` });
     const note = section.affectsPanel ? ' Posted panels are being updated.' : '';
     if (typeof interaction.isFromMessage === 'function' && interaction.isFromMessage()) {
-      await interaction.update(buildHome(guild));
+      await interaction.update(section.view ? buildView(guild, section.view) : buildHome(guild));
       await respond(interaction, { embeds: [embeds.success(`**${section.label}** saved.${note}`)] });
     } else {
       await respond(interaction, { embeds: [embeds.success(`**${section.label}** saved.${note}`)] });
@@ -4264,6 +4795,11 @@ async function handle(interaction) {
   if (prefix === 'dash') {
     if (argument === 'home') {
       await interaction.update(buildHome(guild));
+      return;
+    }
+    // "Edit …" buttons on a dashboard page open that section's form directly.
+    if (argument.startsWith('modal:')) {
+      await interaction.showModal(buildModal(argument.slice('modal:'.length), guild.id));
       return;
     }
     if (argument === 'menu') {
@@ -4301,6 +4837,19 @@ async function handle(interaction) {
       await interaction.update(buildStaffView(guild));
       return;
     }
+    if (argument.startsWith('roles.')) {
+      const picker = ROLE_PICKERS.find((entry) => entry.path === argument);
+      if (!picker) throw new UserError('Unknown role setting.');
+      const roleId = values[0] ?? null;
+      if (roleId) roleService.assertSafeChoice(guild, guild.roles.cache.get(roleId));
+      setSetting(guild.id, argument, roleId);
+      logSoon(guild, 'settings_changed', {
+        staffId: interaction.user.id,
+        details: `${picker.name} ${roleId ? `set to <@&${roleId}>` : 'cleared'}`,
+      });
+      await interaction.update(buildRolesView(guild));
+      return;
+    }
     if (argument === 'customerPermissions') {
       const allowed = new Set(CUSTOMER_PERMISSION_CHOICES.map((choice) => choice.value));
       setSetting(guild.id, 'customerPermissions', values.filter((value) => allowed.has(value)));
@@ -4314,14 +4863,14 @@ async function handle(interaction) {
   if (prefix === 'dashb') {
     const toggle = TOGGLES[argument];
     if (!toggle) throw new UserError('Unknown toggle.');
-    const settings = getSettings(guild.id);
-    const current = toggle.path.split('.').reduce((acc, key) => acc[key], settings);
+    const before = getSettings(guild.id);
+    const current = readPath(before, toggle.path);
     setSetting(guild.id, toggle.path, !current);
     logSoon(guild, 'settings_changed', {
       staffId: interaction.user.id,
-      details: `${toggle.label}: ${!current ? 'on' : 'off'}`,
+      details: `${toggleLabel(toggle, before)}: ${!current ? 'on' : 'off'}`,
     });
-    await interaction.update(buildPermissionsView(guild));
+    await interaction.update(buildView(guild, toggle.view));
     return;
   }
 
@@ -4336,9 +4885,12 @@ module.exports = {
   buildChannelsView,
   buildStaffView,
   buildPermissionsView,
+  buildPaymentsView,
+  buildRolesView,
   buildCategoriesView,
   describeCategory,
   TOGGLES,
+  ROLE_PICKERS,
 };
 });
 
@@ -4369,6 +4921,7 @@ const COMPONENT_ROUTES = {
   tktc: ticketControls.handle,
   tkts: ticketControls.handle,
   tktm: ticketControls.handle,
+  tktp: ticketControls.handle,
   dash: dashboard.handle,
   dashs: dashboard.handle,
   dashb: dashboard.handle,
@@ -4507,6 +5060,34 @@ const SECTIONS = {
       { path: 'order.color', label: 'Color (hex, e.g. #57F287)', type: 'color', max: 20, required: true },
       { path: 'order.footer', label: 'Footer text (blank = none)', type: 'text', max: 500 },
       { path: 'order.image', label: 'Banner image URL (blank = none)', type: 'url' },
+    ],
+  },
+  payment_methods: {
+    emoji: '💳',
+    label: 'Payment details',
+    description: 'Your PayPal / Cash App details and button names',
+    modalTitle: 'Payment Details',
+    view: 'payments',
+    fields: [
+      { path: 'payment.paypal.label', label: 'PayPal button text', type: 'text', max: 80, required: true },
+      { path: 'payment.paypal.details', label: 'PayPal details (email / link, name)', type: 'text', max: 1000, paragraph: true, hint: 'e.g. paypal.me/yourname — Name: Your Name' },
+      { path: 'payment.cashapp.label', label: 'Cash App button text', type: 'text', max: 80, required: true },
+      { path: 'payment.cashapp.details', label: 'Cash App details ($cashtag, name)', type: 'text', max: 1000, paragraph: true, hint: 'e.g. $yourcashtag — Name: Your Name' },
+      { path: 'payment.instructions', label: 'Note shown after they pick (blank = none)', type: 'text', max: 1000, paragraph: true, hint: 'e.g. Send a screenshot once you have paid.' },
+    ],
+  },
+  payment_prompt: {
+    emoji: '💬',
+    label: 'Payment question',
+    description: 'The "How would you like to pay?" message in new tickets',
+    modalTitle: 'Payment Question',
+    view: 'payments',
+    fields: [
+      { path: 'payment.title', label: 'Title (blank = none)', type: 'text', max: 256 },
+      { path: 'payment.description', label: 'Question', type: 'text', max: 2000, paragraph: true, required: true, hint: 'Placeholders: {user} {username} {server} {ticket_number}' },
+      { path: 'payment.color', label: 'Color (hex, e.g. #5865F2)', type: 'color', max: 20, required: true },
+      { path: 'payment.paypal.emoji', label: 'PayPal button emoji (blank = none)', type: 'emoji', max: 60 },
+      { path: 'payment.cashapp.emoji', label: 'Cash App button emoji (blank = none)', type: 'emoji', max: 60 },
     ],
   },
   automation: {
@@ -4670,6 +5251,7 @@ const { isStaff, missingBotPermissions } = require('../utils/permissions');
 const { truncate } = require('../utils/validators');
 const ticketService = require('../services/ticketService');
 const transcripts = require('../services/transcriptService');
+const payments = require('../services/paymentService');
 const { log } = require('../services/logService');
 
 const EPHEMERAL = { flags: MessageFlags.Ephemeral };
@@ -5054,6 +5636,32 @@ async function handleModal(interaction, action, context) {
   throw new UserError('That form is not recognised.');
 }
 
+/* ----------------------------------------------------------------- payment */
+
+/** A payment method button was pressed: save the choice and show that method's details. */
+async function handlePayment(interaction, key, context) {
+  const { guild, channel, ticket, settings, staff, member } = context;
+  if (ticket.user_id !== member.id && !staff) {
+    throw new UserError('Only the customer who opened this ticket can choose the payment method.');
+  }
+  if (ticket.status !== 'open') throw new UserError('This ticket is closed, so the payment method can no longer be changed.');
+  const method = payments.findMethod(settings, key);
+  if (!method) throw new UserError('That payment method is no longer available. Please ask our team how to pay.');
+
+  const previous = ticket.payment_method;
+  const updated = previous === key ? ticket : ticketsDb.update(ticket.id, { payment_method: key });
+  await interaction.update(payments.buildPaymentMessage(guild, updated, settings));
+  if (previous === key) return;
+
+  await ticketService.refreshControlMessage(guild, channel, updated);
+  const before = previous ? payments.methodName(settings, previous) : null;
+  await log(guild, 'payment_selected', {
+    ticket: updated,
+    staffId: member.id !== ticket.user_id ? member.id : undefined,
+    details: `${method.label}${before ? ` (changed from ${before})` : ''}`,
+  });
+}
+
 /* ------------------------------------------------------------------ router */
 
 async function handle(interaction) {
@@ -5065,7 +5673,7 @@ async function handle(interaction) {
   }
 
   // Light anti-spam so double clicks do not trigger the same action twice.
-  if (prefix === 'tkt' || prefix === 'tktc') {
+  if (prefix === 'tkt' || prefix === 'tktc' || prefix === 'tktp') {
     const wait = cooldowns.hit(`ticket-button:${interaction.user.id}:${interaction.channelId}:${prefix}:${action}`, 1500);
     if (wait > 0) throw new UserError('Slow down — that button was just pressed.');
   }
@@ -5085,6 +5693,7 @@ async function handle(interaction) {
   if (prefix === 'tktc') return handleConfirmation(interaction, action, argument, context);
   if (prefix === 'tkts') return handleSelect(interaction, action, context);
   if (prefix === 'tktm') return handleModal(interaction, action, context);
+  if (prefix === 'tktp') return handlePayment(interaction, action, context);
   throw new UserError('That control is not recognised.');
 }
 
@@ -5332,7 +5941,8 @@ async function execute(interaction) {
     value:
       '**Claim** — take ownership of a ticket\n**Order Complete** — thank the customer and wait for their vouch\n' +
       '**Close / Reopen** — close with a transcript, or reopen\n**Add / Remove Member** — manage who can see it\n' +
-      '**Rename** — rename the channel\n**Delete** — save a transcript and delete the channel',
+      '**Rename** — rename the channel\n**Delete** — save a transcript and delete the channel\n' +
+      '**PayPal / Cash App** — the customer picks how to pay and the details are shown',
   });
 
   if (staff) {
@@ -5355,7 +5965,8 @@ async function execute(interaction) {
       {
         name: '🎨 Customization (administrators)',
         value:
-          '`/ticket-config view` • `panel-text` • `welcome-message` • `order-message` • `color` • `images` • `button` • ' +
+          '`/ticket-config view` • `panel-text` • `welcome-message` • `order-message` • `payment-details` • ' +
+          '`payment-message` • `roles` • `color` • `images` • `button` • ' +
           '`vouch-channel` • `logs-channel` • `transcript-channel` • `ticket-category` • `autoclose` • `limits` • ' +
           '`naming` • `toggles` • `permissions` • `placeholders`',
       },
@@ -5783,6 +6394,13 @@ async function setup(interaction) {
     next.push('Create log and transcript channels automatically: `/ticket setup auto_create:True`');
   }
   if (panelsDb.list(guild.id).length === 0) next.push('Post your panel: `/ticket panel`');
+  const { payment, roles } = settings;
+  if (payment.enabled && !payment.paypal.details && !payment.cashapp.details) {
+    next.push('Add your PayPal / Cash App details: `/ticket-config payment-details`');
+  }
+  if (!roles.memberRoleId && !roles.buyerRoleId) {
+    next.push('Give a member role on join and a buyer role after a vouch: `/ticket-config roles`');
+  }
   next.push('Customize everything: `/ticket settings`');
   next.push('Add categories and questions: `/ticket category create`, `/ticket question add`');
 
@@ -6351,6 +6969,7 @@ const { respond } = require('../utils/respond');
 const { PLACEHOLDER_HELP } = require('../utils/placeholders');
 const panelService = require('../services/panelService');
 const { log } = require('../services/logService');
+const roleService = require('../services/roleService');
 const dashboard = require('../interactions/dashboard');
 const { buildModal, BUTTON_STYLE_NAMES, PANEL_MODES } = require('../interactions/settingsSchema');
 const { validateNameFormat } = require('./ticket');
@@ -6371,6 +6990,29 @@ const data = new SlashCommandBuilder()
   .addSubcommand((sub) => sub.setName('panel-text').setDescription('Edit the panel title, description, footer and author'))
   .addSubcommand((sub) => sub.setName('welcome-message').setDescription('Edit the message shown inside new tickets'))
   .addSubcommand((sub) => sub.setName('order-message').setDescription('Edit the Order Complete thank-you message'))
+  .addSubcommand((sub) =>
+    sub.setName('payment-details').setDescription('Set your PayPal / Cash App details and button names'),
+  )
+  .addSubcommand((sub) =>
+    sub.setName('payment-message').setDescription('Edit the "How would you like to pay?" message in new tickets'),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName('roles')
+      .setDescription('Roles given automatically: to new members, and to customers who vouch')
+      .addRoleOption((o) => o.setName('member_role').setDescription('Given to everyone who joins the server'))
+      .addRoleOption((o) => o.setName('buyer_role').setDescription('Given to a customer when their vouch is detected'))
+      .addStringOption((o) =>
+        o
+          .setName('clear')
+          .setDescription('Stop giving a role')
+          .addChoices(
+            { name: 'Member role', value: 'member' },
+            { name: 'Buyer role', value: 'buyer' },
+            { name: 'Both', value: 'both' },
+          ),
+      ),
+  )
   .addSubcommand((sub) =>
     sub
       .setName('color')
@@ -6488,7 +7130,10 @@ const data = new SlashCommandBuilder()
       .addBooleanOption((o) => o.setName('customers_can_close').setDescription('Customers may close their own ticket'))
       .addBooleanOption((o) => o.setName('ping_staff').setDescription('Ping the support role when a ticket opens'))
       .addBooleanOption((o) => o.setName('dm_transcript').setDescription('DM the customer a transcript on close'))
-      .addBooleanOption((o) => o.setName('react_to_vouch').setDescription('React to detected vouches')),
+      .addBooleanOption((o) => o.setName('react_to_vouch').setDescription('React to detected vouches'))
+      .addBooleanOption((o) => o.setName('ask_payment').setDescription('Ask how the customer wants to pay in new tickets'))
+      .addBooleanOption((o) => o.setName('paypal_button').setDescription('Show the PayPal button'))
+      .addBooleanOption((o) => o.setName('cashapp_button').setDescription('Show the Cash App button')),
   )
   .addSubcommand((sub) => sub.setName('permissions').setDescription('Choose what customers can do inside tickets'))
   .addSubcommand((sub) => sub.setName('placeholders').setDescription('List the placeholders you can use in messages'));
@@ -6548,6 +7193,50 @@ const HANDLERS = {
   'panel-text': (interaction) => interaction.showModal(buildModal('panel_text', interaction.guildId)),
   'welcome-message': (interaction) => interaction.showModal(buildModal('welcome', interaction.guildId)),
   'order-message': (interaction) => interaction.showModal(buildModal('order', interaction.guildId)),
+  'payment-details': (interaction) => interaction.showModal(buildModal('payment_methods', interaction.guildId)),
+  'payment-message': (interaction) => interaction.showModal(buildModal('payment_prompt', interaction.guildId)),
+
+  roles: async (interaction) => {
+    const guild = interaction.guild;
+    const memberRole = interaction.options.getRole('member_role');
+    const buyerRole = interaction.options.getRole('buyer_role');
+    const clear = interaction.options.getString('clear');
+    const changes = {};
+    if (clear === 'member' || clear === 'both') changes['roles.memberRoleId'] = null;
+    if (clear === 'buyer' || clear === 'both') changes['roles.buyerRoleId'] = null;
+    if (memberRole) {
+      roleService.assertSafeChoice(guild, memberRole);
+      changes['roles.memberRoleId'] = memberRole.id;
+    }
+    if (buyerRole) {
+      roleService.assertSafeChoice(guild, buyerRole);
+      changes['roles.buyerRoleId'] = buyerRole.id;
+    }
+    if (Object.keys(changes).length === 0) {
+      await interaction.reply({ ...dashboard.buildView(guild, 'roles'), flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const { roles } = settingsDb.setSettings(guild.id, changes);
+    const show = (id) => (id ? `<@&${id}>` : 'not set');
+    const warnings = [roles.memberRoleId, roles.buyerRoleId]
+      .filter(Boolean)
+      .map((id) => [id, roleService.roleProblem(guild, id)])
+      .filter(([, problem]) => problem)
+      .map(([id, problem]) => `\n⚠️ I cannot give out <@&${id}> yet: ${problem}.`);
+    if (roles.memberRoleId && !roleService.canSeeJoins(interaction.client)) {
+      warnings.push(
+        '\n⚠️ Turn on **Server Members Intent** (Discord Developer Portal → your application → Bot) and restart ' +
+          'the bot, otherwise I am not told when people join.',
+      );
+    }
+    await saved(
+      interaction,
+      'Automatic roles updated.\n' +
+        `• New members get: ${show(roles.memberRoleId)}\n• Customers who vouch get: ${show(roles.buyerRoleId)}` +
+        warnings.join(''),
+      { details: `Automatic roles: member ${show(roles.memberRoleId)}, buyer ${show(roles.buyerRoleId)}` },
+    );
+  },
 
   color: async (interaction) => {
     const target = interaction.options.getString('target', true);
@@ -6675,6 +7364,9 @@ const HANDLERS = {
       ping_staff: 'behavior.pingStaff',
       dm_transcript: 'behavior.dmTranscript',
       react_to_vouch: 'behavior.reactToVouch',
+      ask_payment: 'payment.enabled',
+      paypal_button: 'payment.paypal.enabled',
+      cashapp_button: 'payment.cashapp.enabled',
     };
     const changes = {};
     for (const [option, path] of Object.entries(map)) {
@@ -6682,13 +7374,16 @@ const HANDLERS = {
       if (value !== null) changes[path] = value;
     }
     if (Object.keys(changes).length === 0) throw new UserError('Choose at least one toggle to change.');
-    const { behavior } = settingsDb.setSettings(interaction.guildId, changes);
+    const { behavior, payment } = settingsDb.setSettings(interaction.guildId, changes);
     const flag = (value) => (value ? '✅ On' : '❌ Off');
     await saved(
       interaction,
       'Behavior updated.\n' +
         `• Customers can close: ${flag(behavior.customerCanClose)}\n• Ping staff on open: ${flag(behavior.pingStaff)}\n` +
-        `• DM transcript: ${flag(behavior.dmTranscript)}\n• React to vouches: ${flag(behavior.reactToVouch)}`,
+        `• DM transcript: ${flag(behavior.dmTranscript)}\n• React to vouches: ${flag(behavior.reactToVouch)}\n` +
+        `• Ask how they want to pay: ${flag(payment.enabled)}\n` +
+        `• ${payment.paypal.label} button: ${flag(payment.paypal.enabled)}\n` +
+        `• ${payment.cashapp.label} button: ${flag(payment.cashapp.enabled)}`,
       { details: 'Behavior toggles updated' },
     );
   },
@@ -7326,6 +8021,7 @@ const { handleInteraction } = require('./interactions/router');
 const { onMessageCreate } = require('./events/messageCreate');
 const ticketService = require('./services/ticketService');
 const scheduler = require('./services/scheduler');
+const roleService = require('./services/roleService');
 const { inviteUrl } = require('./utils/permissions');
 
 /** Handlers currently running, so shutdown (and tests) can wait for them to finish. */
@@ -7364,9 +8060,17 @@ async function registerCommands(client) {
   }
 }
 
-function createClient() {
+/**
+ * @param {object}  [options]
+ * @param {boolean} [options.memberIntent=true] ask Discord for "member joined" events (needed for the
+ *   member role). It is a privileged intent, so index.js retries without it when Discord says no.
+ */
+function createClient({ memberIntent = true } = {}) {
+  const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent];
+  if (memberIntent) intents.push(GatewayIntentBits.GuildMembers);
+
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+    intents,
     // Nothing pings unless a message explicitly opts in.
     allowedMentions: { parse: [], repliedUser: false },
     makeCache: Options.cacheWithLimits({
@@ -7382,6 +8086,13 @@ function createClient() {
   client.once(Events.ClientReady, async (ready) => {
     logger.info(`Logged in as ${ready.user.tag} - serving ${ready.guilds.cache.size} server(s).`);
     logger.info(`Invite link: ${inviteUrl(ready.user.id)}`);
+    if (!roleService.canSeeJoins(client)) {
+      logger.warn(
+        '"Server Members Intent" is switched off for this bot, so new members will NOT get the member role. ' +
+          'Everything else works. To fix it: Discord Developer Portal → your application → Bot → ' +
+          'turn on "Server Members Intent", then restart the bot.',
+      );
+    }
     await registerCommands(client);
     scheduler.start(client);
     // Catch up on anything that became due while the bot was offline.
@@ -7394,6 +8105,14 @@ function createClient() {
 
   client.on(Events.MessageCreate, (message) => {
     track(onMessageCreate(message));
+  });
+
+  // Member role: on join, or once a new member has accepted the server rules.
+  client.on(Events.GuildMemberAdd, (member) => {
+    track(roleService.handleMemberJoined(member));
+  });
+  client.on(Events.GuildMemberUpdate, (oldMember, newMember) => {
+    if (oldMember.pending && !newMember.pending) track(roleService.handleMemberUpdated(oldMember, newMember));
   });
 
   client.on(Events.ChannelDelete, (channel) => {
@@ -7416,6 +8135,8 @@ function createClient() {
       if (settings.webhookRoleIds.includes(role.id)) {
         changes.webhookRoleIds = settings.webhookRoleIds.filter((id) => id !== role.id);
       }
+      if (settings.roles.memberRoleId === role.id) changes['roles.memberRoleId'] = null;
+      if (settings.roles.buyerRoleId === role.id) changes['roles.buyerRoleId'] = null;
       if (Object.keys(changes).length > 0) settingsDb.setSettings(role.guild.id, changes);
     } catch (error) {
       logger.debug(`Role cleanup failed: ${error.message}`);
@@ -7463,7 +8184,8 @@ function fatal(message) {
 
 if (!config.token) {
   fatal(
-    'DISCORD_TOKEN is not set. Add it as an environment variable (Railway: Service → Variables) ' +
+    'DISCORD_TOKEN is not set. Add it as an environment variable on your host ' +
+      '(Railway: Service → Variables, Fly.io: Secrets) ' +
       'or in a local .env file next to bot.js.',
   );
 }
@@ -7481,16 +8203,29 @@ if (config.isRailway && !config.hasRailwayVolume && !process.env.DATABASE_PATH) 
   );
 }
 
-const client = createClient();
+if (process.env.FLY_APP_NAME && !process.env.DATABASE_PATH) {
+  logger.warn(
+    'Running on Fly.io without DATABASE_PATH. Settings and tickets will be LOST on every deploy. ' +
+      'Create a volume, mount it (for example at /data) and add the secret DATABASE_PATH=/data/ticket-bot.db.',
+  );
+}
 
+let client = null;
 let hasBeenReady = false;
-client.once(Events.ClientReady, () => {
-  hasBeenReady = true;
-});
-client.on(Events.Invalidated, () => {
-  // The session can no longer be resumed. Exit so the host restarts the bot cleanly.
-  fatal('Discord invalidated the session. Exiting so the host can restart the bot.');
-});
+/** Whether we ask Discord for member-join events. Dropped automatically if Discord refuses it. */
+let memberIntent = true;
+
+function buildClient() {
+  client = createClient({ memberIntent });
+  client.once(Events.ClientReady, () => {
+    hasBeenReady = true;
+  });
+  client.on(Events.Invalidated, () => {
+    // The session can no longer be resumed. Exit so the host restarts the bot cleanly.
+    fatal('Discord invalidated the session. Exiting so the host can restart the bot.');
+  });
+}
+buildClient();
 
 /* ------------------------------------------------------------------- login */
 
@@ -7503,9 +8238,19 @@ async function login(attempt = 1) {
       fatal('Discord rejected the bot token. Check that DISCORD_TOKEN is correct (Developer Portal → Bot → Reset Token).');
     }
     if (/disallowed intents/i.test(text)) {
+      if (memberIntent) {
+        // Most likely "Server Members Intent" is off. The bot can run without it
+        // (only the join role needs it), so connect again without asking for it.
+        memberIntent = false;
+        logger.info('Discord refused a privileged intent. Connecting again without "Server Members Intent"…');
+        buildClient();
+        login(attempt);
+        return;
+      }
       fatal(
         'Discord rejected the connection because a privileged intent is not enabled. ' +
-          'Open the Developer Portal → your application → Bot and turn on "Message Content Intent".',
+          'Open the Developer Portal → your application → Bot and turn on "Message Content Intent" ' +
+          '(and "Server Members Intent" if you use the member role).',
       );
     }
     // Network problem or Discord outage: keep trying with a growing delay.
