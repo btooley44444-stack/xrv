@@ -1,10 +1,10 @@
-# fly.toml app configuration file generated for xrv on 2026-12-03T01:13:29Z
+# fly.toml app configuration file generated for xrv on 2026-12-03T01:57:50Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
 app = 'xrv'
-primary_region = 'iad'
+primary_region = 'ewr'
 
 [build]
 [[mounts]]
@@ -15,7 +15,7 @@ primary_region = 'iad'
   auto_extend_size_limit = '10GB'
 
 [http_service]
-  internal_port = 8080
+  internal_port = 3000
   force_https = true
   auto_stop_machines = 'stop'
   auto_start_machines = true
@@ -23,6 +23,6 @@ primary_region = 'iad'
   processes = ['app']
 
 [[vm]]
-  memory = "512mb"
-  cpu_kind = "shared"
+  memory = '512mb'
+  cpu_kind = 'shared'
   cpus = 1
