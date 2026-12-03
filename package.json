@@ -1,5 +1,5 @@
 {
-  "name": "discord-ticket-bot",
+  "name": "xrv",
   "version": "1.0.0",
   "description": "A fully customizable Discord ticket bot with order completion, automatic vouch detection, webhook management, transcripts, logging and statistics.",
   "main": "bot.js",
