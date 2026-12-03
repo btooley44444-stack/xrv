@@ -14,8 +14,6 @@ primary_region = 'ewr'
   auto_extend_size_increment = '1GB'
   auto_extend_size_limit = '10GB'
 
-
-
 [[vm]]
   memory = '512mb'
   cpu_kind = 'shared'
